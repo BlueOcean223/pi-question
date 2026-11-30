@@ -106,8 +106,8 @@ describe("formatAttachments", () => {
 	});
 
 	test("notes alone are still reported — nothing sent is the case the model must be told about", () => {
-		expect(formatAttachments([], ["the current model cannot read images"], false)).toBe(
-			"the current model cannot read images",
+		expect(formatAttachments([], ["[shot.png was not sent: it is not a readable image file.]"], false)).toBe(
+			"[shot.png was not sent: it is not a readable image file.]",
 		);
 	});
 

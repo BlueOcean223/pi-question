@@ -97,7 +97,7 @@ describe("collectImages", () => {
 	const notAnImage = join(import.meta.dirname, "README.md");
 
 	test("reads a real image into a provider-ready block", async () => {
-		const { blocks, attached, notes } = await collectImages([{ question: "Which?", paths: [shot] }], { vision: true });
+		const { blocks, attached, notes } = await collectImages([{ question: "Which?", paths: [shot] }]);
 		expect(blocks).toHaveLength(1);
 		expect(blocks[0]!.type).toBe("image");
 		expect(blocks[0]!.mimeType).toBe("image/png");
@@ -106,24 +106,37 @@ describe("collectImages", () => {
 		expect(notes).toEqual([]);
 	});
 
-	test("a model with no image input is told in words instead of sent a block it cannot read", async () => {
-		const { blocks, notes } = await collectImages([{ question: "Which?", paths: [shot] }], { vision: false });
-		expect(blocks).toHaveLength(0);
-		expect(notes.join("\n")).toContain("cannot read images");
-		expect(notes.join("\n")).toContain("single-select.png");
+	test("loads images sequentially so Photon worker threads never overlap", async () => {
+		let active = 0;
+		let maxConcurrency = 0;
+		const order: string[] = [];
+		const result = await collectImages(
+			[{ question: "Which?", paths: ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"] }],
+			{
+				load: async (path) => {
+					active++;
+					maxConcurrency = Math.max(maxConcurrency, active);
+					order.push(path);
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					active--;
+					return { ok: true, data: `data:${path}`, mimeType: "image/png", hints: [] };
+				},
+			},
+		);
+		expect(maxConcurrency).toBe(1);
+		expect(order).toEqual(["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"]);
+		expect(result.blocks.map((b) => b.data)).toEqual(["data:/tmp/a.png", "data:/tmp/b.png", "data:/tmp/c.png"]);
+		expect(result.attached.map((a) => a.name)).toEqual(["a.png", "b.png", "c.png"]);
 	});
 
 	test("a file that is not an image is reported by name, and the rest still go", async () => {
-		const { blocks, notes } = await collectImages([{ question: "Which?", paths: [notAnImage, shot] }], {
-			vision: true,
-		});
+		const { blocks, notes } = await collectImages([{ question: "Which?", paths: [notAnImage, shot] }]);
 		expect(blocks).toHaveLength(1);
 		expect(notes.join("\n")).toContain("[README.md was not sent: it is not a readable image file.]");
 	});
 
 	test("past the cap the extras are named, not silently dropped", async () => {
 		const { blocks, notes } = await collectImages([{ question: "Which?", paths: [shot, other] }], {
-			vision: true,
 			maxImages: 1,
 		});
 		expect(blocks).toHaveLength(1);
@@ -132,13 +145,13 @@ describe("collectImages", () => {
 
 	test("a file that disappeared between the dialog and the read is reported, not thrown", async () => {
 		const gone = join(import.meta.dirname, "public", "no-such-file.png");
-		const { blocks, notes } = await collectImages([{ question: "Which?", paths: [gone] }], { vision: true });
+		const { blocks, notes } = await collectImages([{ question: "Which?", paths: [gone] }]);
 		expect(blocks).toHaveLength(0);
 		expect(notes.join("\n")).toContain("no-such-file.png was not sent");
 	});
 
 	test("nothing attached means nothing said", async () => {
-		expect(await collectImages([], { vision: true })).toEqual({ blocks: [], attached: [], notes: [] });
+		expect(await collectImages([])).toEqual({ blocks: [], attached: [], notes: [] });
 	});
 });
 

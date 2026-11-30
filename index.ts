@@ -70,24 +70,27 @@ function errorResult(message: string, questions: Question[] = []) {
 }
 
 /**
- * Text and image blocks for a dialog that ran.
+ * Text, image blocks, and details for a dialog that ran.
  *
  * The images are read here rather than in the dialog so the person is never
  * kept waiting on a disk read and a rescale, and so the bytes stay out of
  * `details`, which is written to the session file verbatim.
+ *
+ * Valid image blocks are always attached even when the active model lacks image
+ * input: Pi replaces image blocks with a placeholder per request and preserves
+ * the real blocks in history if the user switches to a vision model later.
  */
-async function resultContent(body: string, result: AskResult, model: ExtensionContext["model"]) {
+async function buildToolResult(body: string, result: AskResult, model: ExtensionContext["model"]) {
 	const sources = result.answers
 		.filter((a) => a.attachments && a.attachments.length > 0)
 		.map((a) => ({ question: a.question, paths: a.attachments ?? [] }));
-	if (sources.length === 0) return [{ type: "text" as const, text: body }];
+	if (sources.length === 0) {
+		return { content: [{ type: "text" as const, text: body }], details: result };
+	}
 
 	let collected: Awaited<ReturnType<typeof collectImages>>;
 	try {
 		collected = await collectImages(sources, {
-			// A model with no image input would be sent a block it cannot read; the
-			// user is told about the attachment in words instead.
-			vision: model?.input.includes("image") ?? false,
 			resizeOptions: model?.inputLimits?.images?.resize,
 			maxImages: model?.inputLimits?.images?.maxPerMessage,
 		});
@@ -95,11 +98,23 @@ async function resultContent(body: string, result: AskResult, model: ExtensionCo
 		// The answers are the thing that cost the user an interruption. Whatever
 		// went wrong with the files, the words still go back.
 		const reason = error instanceof Error ? error.message : String(error);
-		return [{ type: "text" as const, text: `${body}\n\nThe images the user attached could not be read (${reason}).` }];
+		return {
+			content: [{ type: "text" as const, text: `${body}\n\nThe images the user attached could not be read (${reason}).` }],
+			details: result,
+		};
 	}
 	const tail = formatAttachments(collected.attached, collected.notes, result.questions.length > 1);
 	const text = tail ? `${body}\n\n${tail}` : body;
-	return [{ type: "text" as const, text }, ...collected.blocks];
+	const details: AskResult =
+		collected.blocks.length > 0 && model && !model.input.includes("image")
+			? { ...result, imageUnsupportedByModel: model.id || "Current model" }
+			: result;
+	return { content: [{ type: "text" as const, text }, ...collected.blocks], details };
+}
+
+function reuseText(lastComponent: unknown): Text {
+	const existing = lastComponent as Text | undefined;
+	return typeof existing?.setText === "function" ? existing : new Text("", 0, 0);
 }
 
 export default function askUserQuestion(pi: ExtensionAPI) {
@@ -192,40 +207,43 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 			}
 
 			if (result.outcome === "chat") {
-				return {
-					content: await resultContent(formatChatAboutThis(result.questions, result.answers), result, ctx.model),
-					details: result,
-				};
+				return await buildToolResult(formatChatAboutThis(result.questions, result.answers), result, ctx.model);
 			}
 
-			return {
-				content: await resultContent(formatSubmitted(result), result, ctx.model),
-				details: result,
+			return await buildToolResult(formatSubmitted(result), result, ctx.model);
+		},
+
+		renderCall(args, theme, context) {
+			const qs = Array.isArray(args?.questions) ? args.questions : [];
+			let out = theme.fg("toolTitle", theme.bold("ask "));
+			out += theme.fg("muted", `${qs.length} question${qs.length !== 1 ? "s" : ""}`);
+			const headers = qs
+				.map((q, i) => (typeof q?.header === "string" && q.header ? q.header : `Q${i + 1}`))
+				.join(", ");
+			if (headers) out += theme.fg("dim", ` (${headers})`);
+			const text = reuseText(context?.lastComponent);
+			text.setText(out);
+			return text;
+		},
+
+		renderResult(result, _options, theme, context) {
+			const text = reuseText(context?.lastComponent);
+			const finish = (out: string) => {
+				text.setText(out);
+				return text;
 			};
-		},
-
-		renderCall(args, theme, _context) {
-			const qs = (args.questions as Question[]) || [];
-			let text = theme.fg("toolTitle", theme.bold("ask "));
-			text += theme.fg("muted", `${qs.length} question${qs.length !== 1 ? "s" : ""}`);
-			const headers = qs.map((q, i) => q.header || `Q${i + 1}`).join(", ");
-			if (headers) text += theme.fg("dim", ` (${headers})`);
-			return new Text(text, 0, 0);
-		},
-
-		renderResult(result, _options, theme, _context) {
 			const details = result.details as AskResult | undefined;
 			if (!details) {
-				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
+				const first = result.content[0];
+				return finish(first?.type === "text" ? first.text : "");
 			}
 			if (details.outcome === "cancelled") {
 				if (details.questions.length === 0) {
 					// Validation error, not a user cancel — surface the error text
-					const text = result.content[0];
-					return new Text(theme.fg("warning", text?.type === "text" ? text.text : "Invalid input"), 0, 0);
+					const first = result.content[0];
+					return finish(theme.fg("warning", first?.type === "text" ? first.text : "Invalid input"));
 				}
-				return new Text(theme.fg("warning", "Declined to answer"), 0, 0);
+				return finish(theme.fg("warning", "Declined to answer"));
 			}
 			const lines: string[] = [];
 			if (details.outcome === "afk") {
@@ -255,10 +273,15 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 			if (details.outcome === "chat") {
 				lines.push(theme.fg("accent", "→ User wants to chat about this instead"));
 			}
-			if (lines.length === 0) {
-				return new Text(theme.fg("dim", "No options selected"), 0, 0);
+			if (details.imageUnsupportedByModel) {
+				lines.push(
+					theme.fg("warning", `[${details.imageUnsupportedByModel} does not support images; it saw a placeholder instead]`),
+				);
 			}
-			return new Text(lines.join("\n"), 0, 0);
+			if (lines.length === 0) {
+				return finish(theme.fg("dim", "No options selected"));
+			}
+			return finish(lines.join("\n"));
 		},
 	});
 

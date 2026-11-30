@@ -273,11 +273,11 @@ export interface Attachment {
 }
 
 export interface CollectOptions {
-	/** False when the active model cannot read images at all. */
-	vision: boolean;
 	resizeOptions?: ResizeOptions;
 	/** Cap for one tool result. */
 	maxImages?: number;
+	/** Loader override for tests; defaults to `loadImage`. */
+	load?: typeof loadImage;
 }
 
 export interface CollectedImages {
@@ -288,10 +288,17 @@ export interface CollectedImages {
 	notes: string[];
 }
 
-/** Sources are `{question, paths}` pairs, one per answered question. */
+/**
+ * Sources are `{question, paths}` pairs, one per answered question.
+ *
+ * Images are always loaded into content blocks even when the active model has
+ * no image input: Pi replaces image blocks with a placeholder per request and
+ * preserves the real blocks in session history if the user switches to a vision
+ * model later.
+ */
 export async function collectImages(
 	sources: { question: string; paths: string[] }[],
-	options: CollectOptions,
+	options: CollectOptions = {},
 ): Promise<CollectedImages> {
 	const requested: Attachment[] = [];
 	for (const source of sources) {
@@ -303,19 +310,6 @@ export async function collectImages(
 	}
 	if (requested.length === 0) return { blocks: [], attached: [], notes: [] };
 
-	const names = requested.map((a) => a.name).join(", ");
-	if (!options.vision) {
-		return {
-			blocks: [],
-			attached: [],
-			notes: [
-				`The user attached ${requested.length === 1 ? "an image" : `${requested.length} images`} (${names}), ` +
-					`but the current model cannot read images, so ${requested.length === 1 ? "it was" : "they were"} not sent. ` +
-					`Ask the user to describe what it shows, or suggest switching to a model that accepts images.`,
-			],
-		};
-	}
-
 	const cap = Math.max(1, Math.min(options.maxImages ?? MAX_ATTACHMENTS, MAX_ATTACHMENTS));
 	const notes: string[] = [];
 	const overflow = requested.slice(cap);
@@ -326,20 +320,21 @@ export async function collectImages(
 		);
 	}
 
-	// Loaded together: each one is a file read plus a resize on its own worker,
-	// and the person is waiting on all of them with the dialog already gone.
+	// Loaded one at a time: resizeImage() runs Photon WASM in a worker thread,
+	// and overlapping worker threads abort the process on macOS arm64 / Node 24
+	// (pi #10695).
+	const load = options.load ?? loadImage;
 	const sent = requested.slice(0, cap);
-	const loaded = await Promise.all(sent.map((a) => loadImage(a.path, options.resizeOptions)));
-
 	const blocks: ImageBlock[] = [];
 	const attached: Attachment[] = [];
-	for (const [i, result] of loaded.entries()) {
+	for (const a of sent) {
+		const result = await load(a.path, options.resizeOptions);
 		if (!result.ok) {
 			notes.push(result.message);
 			continue;
 		}
 		blocks.push({ type: "image", data: result.data, mimeType: result.mimeType });
-		attached.push(sent[i]!);
+		attached.push(a);
 		notes.push(...result.hints);
 	}
 	return { blocks, attached, notes };
