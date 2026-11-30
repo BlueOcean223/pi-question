@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Attached images are now kept in the tool result even when the active model lacks image input, matching pi 1.6.0's `read` tool: pi substitutes a placeholder per request and the UI shows a warning, so switching to a vision model later lets it see the images.
+- Derived dialog keybinding hints dynamically from pi's active `KeybindingsManager` (including `Alt+V` on Windows/WSL).
+- Added `additionalProperties: false` to the tool parameter schemas.
+
+### Fixed
+
+- Copied `Markdown.render()` output before trimming blank lines to satisfy pi 1.6.0's `readonly string[]` render contract.
+- Loaded and resized attached images sequentially instead of concurrently to avoid overlapping Photon WASM worker threads crashing on macOS arm64 / Node 24 (pi 1.5.1 #10695).
+- Invalidated the dialog render cache on terminal width/height changes and cleared cached Markdown renders on `invalidate()` / theme switches.
+- Added WSL PowerShell clipboard image fallback (running clipboard commands from `cwd: "/"`), fixed Wayland clipboard text lookup being short-circuited by native X11, and avoided redundant `xclip` spawns when `TARGETS` fails.
+- Exposed `capturesViewportInput`, implemented `Focusable` to gate `CURSOR_MARKER`, used `renderFakeCursor()` when available, and stripped UTF-8 BOMs returned by external editors.
+- Guarded `renderCall` against malformed partial streaming arguments and reused `context.lastComponent` in `renderCall` / `renderResult`.
+
 ## [1.3.0] - 2026-11-16
 
 ### Added
