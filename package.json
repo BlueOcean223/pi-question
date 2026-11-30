@@ -1,6 +1,6 @@
 {
   "name": "@blueocean223/pi-question",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "AskUserQuestion tool for pi: single/multi questions, multiSelect, previews, tab navigation",
   "license": "MIT",
   "author": "BlueOcean223",
