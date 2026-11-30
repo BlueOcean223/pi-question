@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { getSelectListTheme } from "@earendil-works/pi-coding-agent";
+import * as piTui from "@earendil-works/pi-tui";
 import { CURSOR_MARKER, Editor, type EditorTheme, type TUI, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 export function createEditorTheme(theme: Theme): EditorTheme {
@@ -68,11 +69,20 @@ export function cursorOffset(editor: Editor): number {
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
- * Insert a reverse-video cell at the cursor without shifting any character.
+ * Wrap the cursor cell in pi-tui's fake-cursor markers when available so TUI
+ * can suppress reverse video when `showHardwareCursor` is enabled; fall back to
+ * reverse video on older pi releases that do not export `renderFakeCursor`.
+ */
+function renderCursorCell(cell: string): string {
+	return typeof piTui.renderFakeCursor === "function" ? piTui.renderFakeCursor(cell) : `\x1b[7m${cell}\x1b[27m`;
+}
+
+/**
+ * Insert a cursor cell at the cursor without shifting any character.
  * At end-of-buffer, and on a literal space, the cell is a non-breaking space:
  * a real space there would tokenize as a wrap break and move the cursor.
  */
-function withCursorCell(buffer: string, offset: number): string {
+function withCursorCell(buffer: string, offset: number, hardwareCursor: boolean): string {
 	const clamped = offset >= 0 && offset <= buffer.length ? offset : buffer.length;
 	const before = buffer.slice(0, clamped);
 	const [first] = graphemes.segment(buffer.slice(clamped));
@@ -82,7 +92,8 @@ function withCursorCell(buffer: string, offset: number): string {
 	const atLineEnd = at === "\n";
 	const cell = at === "" || at === " " || atLineEnd ? "\xa0" : at;
 	const after = buffer.slice(clamped + (atLineEnd ? 0 : at.length));
-	return `${before}${CURSOR_MARKER}\x1b[7m${cell}\x1b[27m${after}`;
+	const marker = hardwareCursor ? CURSOR_MARKER : "";
+	return `${before}${marker}${renderCursorCell(cell)}${after}`;
 }
 
 export interface InlineBufferOptions {
@@ -91,6 +102,8 @@ export interface InlineBufferOptions {
 	cursorOffset: number | undefined;
 	/** Whether to draw the cursor cell at all. */
 	focused: boolean;
+	/** Emit CURSOR_MARKER so TUI positions the hardware/IME cursor here. Defaults to `focused`. */
+	hardwareCursor?: boolean;
 	/** Prefix for the first line, e.g. `❯ 4. `. */
 	prefix: string;
 	/** Prefix for wrapped continuation lines — whitespace of the same width. */
@@ -103,7 +116,7 @@ export interface InlineBufferOptions {
 /** Render the buffer across as many lines as it wraps to. */
 export function renderInlineBuffer(opts: InlineBufferOptions): string[] {
 	const { buffer, focused, prefix, continuationPrefix, contentWidth, style } = opts;
-	const raw = focused ? withCursorCell(buffer, opts.cursorOffset ?? buffer.length) : buffer;
+	const raw = focused ? withCursorCell(buffer, opts.cursorOffset ?? buffer.length, opts.hardwareCursor ?? focused) : buffer;
 	const wrapped = wrapTextWithAnsi(raw, Math.max(1, contentWidth));
 	if (wrapped.length === 0) wrapped.push("");
 	return wrapped.map((segment, i) => (i === 0 ? prefix : continuationPrefix) + (style ? style(segment) : segment));
@@ -150,7 +163,7 @@ export async function editExternally(tui: EditorLifecycle, command: string, valu
 		stopped = true;
 		process.stdout.write(`Launching external editor: ${command}\npi will resume when the editor exits.\n`);
 		await runEditor(command, file);
-		return readFileSync(file, "utf8").replace(/\r?\n$/, "");
+		return readFileSync(file, "utf8").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
 	} finally {
 		try {
 			rmSync(dir, { recursive: true, force: true });

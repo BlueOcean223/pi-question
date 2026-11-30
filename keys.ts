@@ -17,6 +17,24 @@ import { Key, matchesKey } from "@earendil-works/pi-tui";
 /** The subset of Pi's KeybindingsManager the dialog needs. */
 export interface KeybindingMatcher {
 	matches(data: string, id: string): boolean;
+	getKeys?(id: string): readonly string[];
+}
+
+export interface KeymapOptions {
+	platform?: NodeJS.Platform;
+	env?: NodeJS.ProcessEnv;
+}
+
+/** Windows and WSL share the Alt+V paste-image fallback (pi #11765). */
+export function useWindowsKeybindings(
+	platform: NodeJS.Platform = process.platform,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return platform === "win32" || (platform === "linux" && Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP));
+}
+
+function defaultPasteKeys(platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv): readonly string[] {
+	return useWindowsKeybindings(platform, env) ? ["alt+v", "ctrl+v"] : ["ctrl+v"];
 }
 
 /** Collapse/expand the dialog to read the transcript behind it. */
@@ -46,13 +64,18 @@ export interface Keymap {
 	collapse(data: string): boolean;
 }
 
-export function createKeymap(kb: KeybindingMatcher | undefined): Keymap {
+export function createKeymap(kb: KeybindingMatcher | undefined, options?: KeymapOptions): Keymap {
 	// Pi always supplies the manager. The duck-typed check, rather than a
 	// truthiness test, is what keeps a host that passes a partial object from
 	// throwing on every single keystroke instead of falling back to defaults.
 	const resolver = typeof kb?.matches === "function" ? kb : undefined;
-	const bound = (id: string, fallback: string) => (data: string) =>
-		resolver ? resolver.matches(data, id) : matchesKey(data, fallback as Parameters<typeof matchesKey>[1]);
+	const bound = (id: string, fallback: string | readonly string[]) => {
+		const defaults = typeof fallback === "string" ? [fallback] : fallback;
+		return (data: string) =>
+			resolver
+				? resolver.matches(data, id)
+				: defaults.some((spec) => matchesKey(data, spec as Parameters<typeof matchesKey>[1]));
+	};
 
 	const selectUp = bound("tui.select.up", "up");
 	const selectDown = bound("tui.select.down", "down");
@@ -76,16 +99,85 @@ export function createKeymap(kb: KeybindingMatcher | undefined): Keymap {
 		newline: bound("tui.input.newLine", "shift+enter"),
 		cancel: bound("tui.select.cancel", "escape"),
 		externalEditor: bound("app.editor.external", "ctrl+g"),
-		pasteImage: bound("app.clipboard.pasteImage", "ctrl+v"),
+		pasteImage: bound("app.clipboard.pasteImage", defaultPasteKeys(options?.platform, options?.env)),
 		space: (d) => matchesKey(d, Key.space),
 		collapse: (d) => matchesKey(d, COLLAPSE_KEY),
 	};
 }
 
-/** Pretty-print a key spec for the hint row: `ctrl+]` -> `Ctrl+]`. */
+const KEY_LABELS: Record<string, string> = {
+	esc: "Esc",
+	escape: "Esc",
+	enter: "Enter",
+	return: "Enter",
+	tab: "Tab",
+	space: "Space",
+	backspace: "Backspace",
+	delete: "Del",
+	insert: "Ins",
+	home: "Home",
+	end: "End",
+	pageup: "PgUp",
+	pagedown: "PgDn",
+	up: "↑",
+	down: "↓",
+	left: "←",
+	right: "→",
+};
+
+/** Pretty-print a key spec for the hint row: `ctrl+]` -> `Ctrl+]`, `escape` -> `Esc`. */
 export function formatKeySpec(spec: string): string {
-	return spec
-		.split("+")
-		.map((part) => (part.length <= 1 ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1)))
+	const parts = spec.endsWith("++") ? [...spec.slice(0, -2).split("+"), "+"] : spec.split("+");
+	return parts
+		.map((part) => {
+			const named = KEY_LABELS[part.toLowerCase()];
+			if (named) return named;
+			return part.length <= 1 ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+		})
 		.join("+");
+}
+
+export interface KeyLabels {
+	move: string;
+	confirm: string;
+	saveEdit: string;
+	newline: string;
+	cancel: string;
+	externalEditor: string;
+	pasteImage: string;
+}
+
+/** Resolve display labels for the dialog's hint bar from Pi's active keybindings. */
+export function keyLabels(kb: KeybindingMatcher | undefined, options?: KeymapOptions): KeyLabels {
+	const getKeys = typeof kb?.getKeys === "function" ? (id: string) => kb.getKeys!(id) : undefined;
+	const keysOf = (id: string, fallback: readonly string[]): readonly string[] => {
+		const bound = getKeys?.(id);
+		return bound && bound.length > 0 ? bound : fallback;
+	};
+	const first = (id: string, fallback: readonly string[]) => formatKeySpec(keysOf(id, fallback)[0]!);
+
+	const pasteDefaults = defaultPasteKeys(options?.platform, options?.env);
+	const selectConfirmKeys = getKeys ? getKeys("tui.select.confirm") : [];
+	const inputSubmitKeys = getKeys ? getKeys("tui.input.submit") : [];
+	const newLineKeys = keysOf("tui.input.newLine", ["shift+enter"]);
+
+	const confirmSpec = selectConfirmKeys[0] ?? inputSubmitKeys[0] ?? "enter";
+	// While editing, `newline` is checked before `confirm`, so prefer a submit/confirm
+	// key not shadowed by `newline` (e.g. Enter=newline, Ctrl+Enter=submit).
+	const newLineSet = new Set(newLineKeys.map((k) => k.toLowerCase()));
+	const editCandidates = [...inputSubmitKeys, ...selectConfirmKeys];
+	const saveEditSpec =
+		editCandidates.find((k) => !newLineSet.has(k.toLowerCase())) ?? editCandidates[0] ?? "enter";
+
+	const up = first("tui.select.up", ["up"]);
+	const down = first("tui.select.down", ["down"]);
+	return {
+		move: up === "↑" && down === "↓" ? "↑↓" : `${up}/${down}`,
+		confirm: formatKeySpec(confirmSpec),
+		saveEdit: formatKeySpec(saveEditSpec),
+		newline: formatKeySpec(newLineKeys[0]!),
+		cancel: first("tui.select.cancel", ["escape"]),
+		externalEditor: first("app.editor.external", ["ctrl+g"]),
+		pasteImage: first("app.clipboard.pasteImage", pasteDefaults),
+	};
 }

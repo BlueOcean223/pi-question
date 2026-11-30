@@ -5,9 +5,10 @@
  */
 
 import { afterEach, describe, expect, jest, test } from "bun:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { TUI } from "@earendil-works/pi-tui";
+import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import { CURSOR_MARKER, isFocusable, type TUI } from "@earendil-works/pi-tui";
 import { createDialog, type DialogComponent, type DialogDeps } from "./dialog.ts";
+import type { KeybindingMatcher } from "./keys.ts";
 import type { AskResult, Question } from "./types.ts";
 
 const KEY = {
@@ -25,7 +26,13 @@ const plainTheme = new Proxy(
 	{ get: () => (...args: unknown[]) => args[args.length - 1] },
 ) as unknown as Theme;
 
-const tui = { requestRender() {}, terminal: { rows: 40, columns: 100 } } as unknown as TUI;
+function makeTui(rows = 40, columns = 100) {
+	const terminal = { rows, columns };
+	return {
+		terminal,
+		tui: { requestRender() {}, terminal } as unknown as TUI,
+	};
+}
 
 function question(text: string, header: string, labels = ["A", "B"]): Question {
 	return { header, question: text, options: labels.map((label) => ({ label })), multiSelect: false };
@@ -36,26 +43,33 @@ const TWO = [question("Which one?", "Pick"), question("And then?", "Then")];
 
 let open: DialogComponent | undefined;
 
-function openDialog(questions: Question[], extra: Partial<DialogDeps> = {}) {
+function openDialog(
+	questions: Question[],
+	extra: Partial<DialogDeps> & { kb?: KeybindingMatcher; rows?: number; columns?: number } = {},
+) {
+	const { kb, rows, columns, ...deps } = extra;
+	const { terminal, tui } = makeTui(rows, columns);
 	let result: AskResult | undefined;
 	const component = createDialog({
 		questions,
 		cwd: "/tmp",
 		externalEditorCommand: () => undefined,
 		notify() {},
-		...extra,
-	})(tui, plainTheme, undefined, (r) => {
+		...deps,
+	})(tui, plainTheme, kb, (r) => {
 		result = r;
 	});
 	open = component;
 	return {
+		component,
+		terminal,
 		press(...keys: string[]) {
 			for (const key of keys) component.handleInput(key);
 		},
 		type(text: string) {
 			for (const ch of text) component.handleInput(ch);
 		},
-		screen: () => component.render(100).join("\n"),
+		screen: (width = 100) => component.render(width).join("\n"),
 		get result() {
 			return result;
 		},
@@ -177,5 +191,121 @@ describe("idle auto-submit", () => {
 		d.press(KEY.collapse);
 		jest.advanceTimersByTime(60_000);
 		expect(d.result?.outcome).toBe("afk");
+	});
+});
+
+describe("render cache and invalidation", () => {
+	test("recomputes layout when rendered at a new width or changed terminal height", () => {
+		const tall = [
+			question("Which option should we pick?", "Pick", ["Option A", "Option B", "Option C", "Option D"]),
+		];
+		const d = openDialog(tall, { rows: 40 });
+
+		const wide = d.component.render(100);
+		const narrow = d.component.render(60);
+		expect(wide[0]).toBe("─".repeat(100));
+		expect(narrow[0]).toBe("─".repeat(60));
+
+		// Shrinking terminal rows must re-clip the body rather than return cached tall lines.
+		const beforeShrink = d.component.render(100);
+		d.terminal.rows = 16;
+		const afterShrink = d.component.render(100);
+		expect(afterShrink.length).toBeLessThan(beforeShrink.length);
+		expect(afterShrink.join("\n")).toContain("more");
+	});
+
+	test("invalidate() clears mdCache and refreshes the markdown theme", () => {
+		try {
+			initTheme("dark");
+			const d = openDialog([question("Use `foo` or `bar`?", "Pick")]);
+			const darkLine = d.component.render(100).find((line) => line.includes("foo"));
+			expect(darkLine).toBeDefined();
+
+			// Switching themes without invalidate() keeps cached markdown colors.
+			initTheme("light");
+			d.press("\x1b[B"); // moves cursor (clears cachedLines) but leaves mdCache warm
+			const stillDarkLine = d.component.render(100).find((line) => line.includes("foo"));
+			expect(stillDarkLine).toBe(darkLine);
+
+			// invalidate() drops mdCache and refreshes mdTheme so light colors appear immediately.
+			d.component.invalidate();
+			const lightLine = d.component.render(100).find((line) => line.includes("foo"));
+			expect(lightLine).toBeDefined();
+			expect(lightLine).not.toBe(darkLine);
+		} finally {
+			initTheme();
+		}
+	});
+});
+
+describe("dynamic keybinding hints", () => {
+	test("renders remapped keys in question, editing, submit, and collapsed views", () => {
+		const specs: Record<string, string[]> = {
+			"tui.select.up": ["k"],
+			"tui.select.down": ["j"],
+			"tui.select.confirm": ["enter"],
+			"tui.input.submit": ["ctrl+enter"],
+			"tui.input.newLine": ["enter"],
+			"tui.select.cancel": ["ctrl+q"],
+			"app.editor.external": ["ctrl+e"],
+			"app.clipboard.pasteImage": ["alt+v", "ctrl+v"],
+		};
+		const kb: KeybindingMatcher = {
+			matches: () => false,
+			getKeys: (id) => specs[id] ?? [],
+		};
+		const d = openDialog(TWO, { kb });
+
+		const normal = d.screen();
+		expect(normal).toContain("K/J move");
+		expect(normal).toContain("Ctrl+Q cancel");
+
+		// Open inline editor (row 3 is free-text)
+		d.press("3");
+		const editing = d.screen();
+		expect(editing).toContain("Ctrl+Enter save");
+		expect(editing).toContain("Enter line");
+		expect(editing).toContain("Alt+V image");
+		expect(editing).toContain("Ctrl+E editor");
+		expect(editing).toContain("Ctrl+Q back");
+		expect(editing).toContain("K/J move away");
+
+		// Collapse banner uses the remapped cancel key too
+		d.press(KEY.collapse);
+		expect(d.screen()).toContain("Ctrl+Q to cancel");
+
+		// Reopen, leave editing via Tab to Q2 and Tab again to Submit tab
+		d.press(KEY.collapse, KEY.tab, KEY.tab);
+		const submit = d.screen();
+		expect(submit).toContain("Enter submit");
+		expect(submit).toContain("Ctrl+Q cancel");
+	});
+});
+
+describe("fullscreen viewport input and Focusable", () => {
+	test("capturesViewportInput tracks collapsed state", () => {
+		const d = openDialog(ONE);
+		expect(d.component.capturesViewportInput).toBe(true);
+		d.press(KEY.collapse);
+		expect(d.component.capturesViewportInput).toBe(false);
+		d.press(KEY.collapse);
+		expect(d.component.capturesViewportInput).toBe(true);
+	});
+
+	test("implements Focusable and gates CURSOR_MARKER on focused", () => {
+		const d = openDialog(ONE);
+		expect(isFocusable(d.component)).toBe(true);
+		d.press("3"); // enter free-text editing
+
+		// Focused by default: emits CURSOR_MARKER.
+		expect(d.screen()).toContain(CURSOR_MARKER);
+
+		// Losing focus invalidates render cache and suppresses CURSOR_MARKER.
+		d.component.focused = false;
+		expect(d.screen()).not.toContain(CURSOR_MARKER);
+
+		// Regaining focus restores CURSOR_MARKER.
+		d.component.focused = true;
+		expect(d.screen()).toContain(CURSOR_MARKER);
 	});
 });

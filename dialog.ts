@@ -17,6 +17,7 @@ import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import {
 	decodeKittyPrintable,
 	type Editor,
+	type Focusable,
 	isKeyRelease,
 	Markdown,
 	stripTerminalSequences,
@@ -28,7 +29,7 @@ import {
 import { AFK_COUNTDOWN_MS } from "./afk.ts";
 import { extensionFromMagic, readClipboardImage, readClipboardText } from "./clipboard.ts";
 import { attachedPaths, attachmentLabel, resolveImagePath } from "./images.ts";
-import { COLLAPSE_KEY, createKeymap, formatKeySpec, type KeybindingMatcher, type Keymap } from "./keys.ts";
+import { COLLAPSE_KEY, createKeymap, formatKeySpec, type KeybindingMatcher, keyLabels, type Keymap } from "./keys.ts";
 import {
 	bodyHeightCap,
 	focusWindow,
@@ -63,11 +64,12 @@ export interface DialogDeps {
 	afkTimeoutMs?: number;
 }
 
-export interface DialogComponent {
+export interface DialogComponent extends Focusable {
 	render(width: number): string[];
 	invalidate(): void;
 	handleInput(data: string): void;
 	dispose(): void;
+	readonly capturesViewportInput: boolean;
 }
 
 /** Extract a printable character from raw input (legacy or Kitty protocol). */
@@ -102,7 +104,12 @@ export function createDialog(deps: DialogDeps) {
 		let currentTab = 0;
 		let editing: EditKind = "none";
 		let collapsed = false;
+		// Default true so standalone/older hosts without Focusable still emit the
+		// cursor marker; Pi's TUI.setFocus toggles this when overlays steal focus.
+		let dialogFocused = true;
 		let cachedLines: string[] | undefined;
+		let cachedWidth: number | undefined;
+		let cachedRows: number | undefined;
 		const cursorByQ = questions.map(() => 0);
 		// Sticky "which option's preview is showing" for preview-layout questions:
 		// stays put when focus moves onto Skip/Chat, instead of snapping to
@@ -124,13 +131,19 @@ export function createDialog(deps: DialogDeps) {
 		const isMulti = questions.length > 1;
 		const totalTabs = questions.length + 1; // questions + Submit
 
-		const mdTheme = getMarkdownTheme();
+		let mdTheme = getMarkdownTheme();
 		const mdCache = new Map<string, string[]>(); // `${qi}:${oi}:${width}` -> rendered lines
 		const heightCache = new Map<number, number>(); // width -> global body height
 		const leftWidthCache = new Map<number, number>(); // width -> preview column split
 
-		function refresh() {
+		function clearRenderCache() {
 			cachedLines = undefined;
+			cachedWidth = undefined;
+			cachedRows = undefined;
+		}
+
+		function refresh() {
+			clearRenderCache();
 			tui.requestRender();
 		}
 
@@ -817,6 +830,7 @@ export function createDialog(deps: DialogDeps) {
 						buffer: notesDisplay(qi),
 						cursorOffset: cursorOffset(notesEditor(qi)),
 						focused: true,
+						hardwareCursor: dialogFocused,
 						prefix: label,
 						continuationPrefix: " ".repeat(labelW),
 						contentWidth: Math.max(4, width - labelW),
@@ -885,6 +899,7 @@ export function createDialog(deps: DialogDeps) {
 						buffer: freeformDisplay(qi),
 						cursorOffset: cursorOffset(freeEditor(qi)),
 						focused: true,
+						hardwareCursor: dialogFocused,
 						prefix,
 						continuationPrefix: " ".repeat(prefixW),
 						contentWidth: avail,
@@ -958,7 +973,7 @@ export function createDialog(deps: DialogDeps) {
 				const qKey = `q${qi}:${width}`;
 				let qLines = mdCache.get(qKey);
 				if (!qLines) {
-					qLines = new Markdown(question.question, 0, 0, mdTheme).render(Math.max(1, width - 1));
+					qLines = [...new Markdown(question.question, 0, 0, mdTheme).render(Math.max(1, width - 1))];
 					while (qLines.length > 0 && visibleWidth(qLines[qLines.length - 1]!.trim()) === 0) qLines.pop();
 					mdCache.set(qKey, qLines);
 				}
@@ -1076,14 +1091,15 @@ export function createDialog(deps: DialogDeps) {
 				}
 			}
 			lines.push("");
+			const labels = keyLabels(kb);
 			if (allSettled()) {
-				addWrapped(theme.fg("success", "Press Enter to submit"));
+				addWrapped(theme.fg("success", `Press ${labels.confirm} to submit`));
 			} else {
 				const missing = questions
 					.filter((_, i) => !isSettled(i))
 					.map((qq) => qq.header)
 					.join(", ");
-				addWrapped(theme.fg("warning", `Unanswered: ${missing} — Enter submits anyway`));
+				addWrapped(theme.fg("warning", `Unanswered: ${missing} — ${labels.confirm} submits anyway`));
 			}
 			return lines;
 		}
@@ -1138,26 +1154,33 @@ export function createDialog(deps: DialogDeps) {
 		}
 
 		function hintLines(width: number): string[] {
+			const labels = keyLabels(kb);
 			let parts: string[];
 			if (editing === "freetext" || editing === "notes") {
-				parts = ["Enter save", "Shift+Enter line", "Ctrl+V image", "Ctrl+G editor", "Esc back"];
-				if (editing === "freetext") parts.push("↑↓ move away");
+				parts = [
+					`${labels.saveEdit} save`,
+					`${labels.newline} line`,
+					`${labels.pasteImage} image`,
+					`${labels.externalEditor} editor`,
+					`${labels.cancel} back`,
+				];
+				if (editing === "freetext") parts.push(`${labels.move} move away`);
 				if (isMulti) parts.push("Tab questions");
 			} else if (currentTab === questions.length) {
-				parts = ["Tab/←→ questions", "Enter submit", "Esc cancel"];
+				parts = ["Tab/←→ questions", `${labels.confirm} submit`, `${labels.cancel} cancel`];
 			} else {
 				parts = [];
 				if (isMulti) parts.push("Tab/←→ questions");
-				parts.push("↑↓ move");
+				parts.push(`${labels.move} move`);
 				const question = q();
 				if (hasPreviewLayout(question)) {
-					parts.push("1-9 focus", "Enter select", "n note");
+					parts.push("1-9 focus", `${labels.confirm} select`, "n note");
 				} else if (question.multiSelect) {
-					parts.push("1-9/Space toggle", "Enter confirm");
+					parts.push("1-9/Space toggle", `${labels.confirm} confirm`);
 				} else {
-					parts.push("1-9/Enter select");
+					parts.push(`1-9/${labels.confirm} select`);
 				}
-				parts.push("Skip unanswered", "Esc cancel");
+				parts.push("Skip unanswered", `${labels.cancel} cancel`);
 			}
 			parts.push(`${formatKeySpec(COLLAPSE_KEY)} collapse`);
 			const remaining = remainingAfkMs();
@@ -1183,13 +1206,20 @@ export function createDialog(deps: DialogDeps) {
 		}
 
 		function render(width: number): string[] {
-			if (cachedLines) return cachedLines;
+			const rows = tui.terminal.rows;
+			if (cachedLines && cachedWidth === width && cachedRows === rows) return cachedLines;
 			const renderWidth = Math.max(1, width);
 
 			if (collapsed) {
+				const labels = keyLabels(kb);
 				cachedLines = [
-					theme.fg("dim", ` … ask_user_question collapsed — ${formatKeySpec(COLLAPSE_KEY)} to reopen, Esc to cancel`),
+					theme.fg(
+						"dim",
+						` … ask_user_question collapsed — ${formatKeySpec(COLLAPSE_KEY)} to reopen, ${labels.cancel} to cancel`,
+					),
 				];
+				cachedWidth = width;
+				cachedRows = rows;
 				return cachedLines;
 			}
 
@@ -1201,7 +1231,7 @@ export function createDialog(deps: DialogDeps) {
 			const hint = hintLines(renderWidth);
 			// Top rule + tab bar + the blank above the hint + the hint + bottom rule.
 			const chromeRows = 1 + tabs.length + 1 + hint.length + 1;
-			const cap = bodyHeightCap(tui.terminal.rows, chromeRows);
+			const cap = bodyHeightCap(rows, chromeRows);
 
 			let body: string[];
 			let focusLine = 0;
@@ -1227,6 +1257,8 @@ export function createDialog(deps: DialogDeps) {
 			lines.push(theme.fg("accent", "─".repeat(renderWidth)));
 
 			cachedLines = lines;
+			cachedWidth = width;
+			cachedRows = rows;
 			return lines;
 		}
 
@@ -1252,9 +1284,23 @@ export function createDialog(deps: DialogDeps) {
 		}
 
 		return {
+			get focused() {
+				return dialogFocused;
+			},
+			set focused(value: boolean) {
+				if (dialogFocused === value) return;
+				dialogFocused = value;
+				clearRenderCache();
+			},
+			get capturesViewportInput() {
+				return !collapsed;
+			},
 			render,
 			invalidate: () => {
-				cachedLines = undefined;
+				clearRenderCache();
+				mdCache.clear();
+				heightCache.clear();
+				mdTheme = getMarkdownTheme();
 			},
 			handleInput,
 			dispose: () => {
